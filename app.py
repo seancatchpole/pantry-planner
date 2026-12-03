@@ -12,7 +12,9 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from typing import Literal
+
+from pydantic import BaseModel, field_validator
 
 BASE = Path(__file__).parent
 DB_PATH = Path(os.environ.get("PANTRY_DB", BASE / "data" / "pantry.db"))
@@ -30,15 +32,44 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="Pantry Planner", lifespan=lifespan)
 
 
+class _Conn(sqlite3.Connection):
+    """`with db() as conn:` commits (or rolls back on error) and then closes.
+    Plain sqlite3 connections only commit on __exit__, which leaked handles."""
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            self.close()
+
+
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, factory=_Conn)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
+def week_param(week_start: str | None) -> date:
+    """Parse a ?week_start= query value; default to this week's Monday."""
+    if not week_start:
+        return monday_of(date.today())
+    try:
+        return date.fromisoformat(week_start)
+    except ValueError:
+        raise HTTPException(422, "week_start must be a date in YYYY-MM-DD format") from None
+
+
+def require_recipe(conn, recipe_id: int):
+    if not conn.execute("SELECT 1 FROM recipes WHERE id=?", (recipe_id,)).fetchone():
+        raise HTTPException(404, f"recipe {recipe_id} not found")
+
+
 def init_db():
-    conn = db()
+    with db() as conn:
+        _init_schema(conn)
+
+
+def _init_schema(conn):
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS inventory (
@@ -111,8 +142,6 @@ def init_db():
                  r["protein_per_serving"], json.dumps(r["ingredients"]),
                  r["steps"], ",".join(r.get("tags", []))),
             )
-    conn.commit()
-    conn.close()
 
 
 init_db()
@@ -130,7 +159,7 @@ ALIAS_GROUPS = [
     ("scallions", "green onions", "spring onions"),
     ("cilantro", "fresh coriander"),
     ("bell peppers", "sweet peppers"),
-    ("crushed red pepper", "red pepper flakes", "chili flakes", "chile flakes"),
+    ("red pepper flakes", "crushed red pepper", "chili flakes", "chile flakes"),
     ("eggplant", "aubergine"),
     ("zucchini", "courgette", "courgettes"),
     ("heavy cream", "heavy whipping cream", "whipping cream"),
@@ -152,33 +181,95 @@ def alias_norm(s: str) -> str:
     return n
 
 
-def similar(a: str, b: str) -> bool:
-    a, b = alias_norm(a), alias_norm(b)
+def _singular(t: str) -> str:
+    """Crude plural folding so 'eggs' ~ 'egg'. Applied to both sides, so odd
+    stems ('molass') are harmless as long as they are consistent."""
+    if len(t) > 3 and t.endswith("ies"):
+        return t[:-3] + "y"
+    if len(t) > 3 and t.endswith("oes"):
+        return t[:-2]
+    if len(t) > 4 and t.endswith(("ches", "shes", "xes")):
+        return t[:-2]
+    if len(t) > 3 and t.endswith("s") and not t.endswith(("ss", "us", "is")):
+        return t[:-1]
+    return t
+
+
+def name_tokens(s: str) -> tuple:
+    return tuple(_singular(t) for t in alias_norm(s).split())
+
+
+# A word right after the shared name turns it into a different product:
+# "chicken" is not "chicken broth", "lemon" is not "lemon juice".
+COMPOUND_NEXT = frozenset((
+    "broth stock bouillon sauce paste powder flake cheese juice zest extract seed "
+    "flour chip vinegar cider milk oil butter cream jam jelly syrup water wine noodle "
+    "tortilla"
+).split())
+
+
+def tokens_match(a: tuple, b: tuple) -> bool:
+    """Whole-word containment: every word of the shorter name appears in the longer
+    one ('chicken thighs' ~ 'boneless skinless chicken thighs'), and the shorter
+    name's last word is not followed by a compound-forming word."""
     if not a or not b:
         return False
     if a == b:
         return True
-    # token containment: "chicken thighs" matches "boneless chicken thighs"
-    at, bt = set(a.split()), set(b.split())
-    return a in b or b in a or (len(at & bt) >= min(len(at), len(bt)) and (at <= bt or bt <= at))
+    short, long = (a, b) if len(a) <= len(b) else (b, a)
+    if not set(short) <= set(long):
+        return False
+    head = short[-1]
+    return any(t == head and (i + 1 == len(long) or long[i + 1] not in COMPOUND_NEXT)
+               for i, t in enumerate(long))
+
+
+def similar(a: str, b: str) -> bool:
+    return tokens_match(name_tokens(a), name_tokens(b))
 
 
 HEADER_RE = re.compile(r"^(for the|finishing|topping|seasoned crumb|to taste|serve with)", re.I)
 
 PROTEIN_BUCKETS = {
-    "chicken": ("chicken", "gai pad", "katsu"),
-    "beef": ("beef", "steak", "short rib", "brisket", "bolognese", "burger", "chili"),
-    "pork": ("pork", "sausage", "kielbasa", "carnitas", "pancetta"),
+    "chicken": ("chicken",),
+    "beef": ("beef", "steak", "short rib", "brisket"),
+    "pork": ("pork", "sausage", "kielbasa", "pancetta"),
     "fish": ("salmon", "fish", "tuna", "cod", "whitefish"),
-    "shellfish": ("shrimp", "scampi"),
+    "shellfish": ("shrimp",),
     "turkey": ("turkey",),
-    "lamb": ("lamb", "lamb shoulder"),
+    "lamb": ("lamb",),
+}
+# Dish names that imply a protein but would misfire as ingredient words
+# ("chili powder" is not beef). Only matched against the recipe name.
+DISH_BUCKETS = {
+    "chicken": ("gai pad", "katsu"),
+    "beef": ("bolognese", "burger", "chili"),
+    "pork": ("carnitas",),
+    "shellfish": ("scampi",),
 }
 
 
+def _bucket_regexes(table):
+    return {b: re.compile(r"\b(?:" + "|".join(re.escape(w) for w in words) + r")(?:e?s)?\b")
+            for b, words in table.items()}
+
+
+_PROTEIN_RX = _bucket_regexes(PROTEIN_BUCKETS)
+_DISH_RX = _bucket_regexes(DISH_BUCKETS)
+# Ingredient lines that name a protein only as flavoring: "chicken broth", "fish sauce".
+_FLAVORING_RX = re.compile(r"\b(?:broth|stock|bouillon|base|sauce|powder|paste|fat|drippings|"
+                           r"gelatin|seasoning|flakes?)\b")
+
+
 def protein_buckets(rec) -> set:
-    blob = (rec["name"] + " " + " ".join(i.get("name", "") for i in rec["ingredients"])).lower()
-    return {b for b, words in PROTEIN_BUCKETS.items() if any(w in blob for w in words)}
+    name = rec["name"].lower()
+    found = {b for b, rx in _PROTEIN_RX.items() if rx.search(name)}
+    found |= {b for b, rx in _DISH_RX.items() if rx.search(name)}
+    for ing in rec["ingredients"]:
+        n = (ing.get("name") or "").lower()
+        if n and not is_ing_header(n) and not _FLAVORING_RX.search(n):
+            found |= {b for b, rx in _PROTEIN_RX.items() if rx.search(n)}
+    return found
 
 
 def is_ing_header(name: str) -> bool:
@@ -188,13 +279,23 @@ def is_ing_header(name: str) -> bool:
 
 # ---------------- inventory ----------------
 
+Location = Literal["pantry", "fridge", "freezer"]
+Kind = Literal["weeknight", "weekend"]
+
+
 class ItemIn(BaseModel):
     name: str
     qty: float = 1
     unit: str = ""
-    location: str = "pantry"   # pantry | freezer | fridge
+    location: Location = "pantry"
     category: str = ""
     source: str = ""
+
+    @field_validator("location", mode="before")
+    @classmethod
+    def _location(cls, v):
+        # Forgiving about case/blank ("Freezer", "") so agent-filled receipts still post.
+        return str(v or "").strip().lower() or "pantry"
 
 
 class ReceiptIn(BaseModel):
@@ -204,28 +305,25 @@ class ReceiptIn(BaseModel):
 
 @app.get("/api/inventory")
 def list_inventory():
-    rows = db().execute("SELECT * FROM inventory ORDER BY location, name").fetchall()
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM inventory ORDER BY location, name").fetchall()
     return [dict(r) for r in rows]
 
 
 @app.post("/api/inventory")
 def add_item(item: ItemIn):
-    conn = db()
-    for r in conn.execute("SELECT * FROM inventory").fetchall():
-        if similar(r["name"], item.name):
-            conn.execute(
-                "UPDATE inventory SET qty = qty + ?, unit = COALESCE(NULLIF(?, ''), unit), "
-                "location = ?, updated_at = datetime('now') WHERE id = ?",
-                (item.qty, item.unit, item.location or r["location"], r["id"]))
-            conn.commit()
-            conn.close()
-            return {"merged": r["id"], "name": r["name"]}
-    cur = conn.execute(
-        "INSERT INTO inventory(name,category,location,qty,unit,source) VALUES(?,?,?,?,?,?)",
-        (item.name, item.category, item.location, item.qty, item.unit, item.source))
-    conn.commit()
-    conn.close()
-    return {"added": cur.lastrowid, "name": item.name}
+    with db() as conn:
+        for r in conn.execute("SELECT * FROM inventory").fetchall():
+            if similar(r["name"], item.name):
+                conn.execute(
+                    "UPDATE inventory SET qty = qty + ?, unit = COALESCE(NULLIF(?, ''), unit), "
+                    "location = ?, updated_at = datetime('now') WHERE id = ?",
+                    (item.qty, item.unit, item.location or r["location"], r["id"]))
+                return {"merged": r["id"], "name": r["name"]}
+        cur = conn.execute(
+            "INSERT INTO inventory(name,category,location,qty,unit,source) VALUES(?,?,?,?,?,?)",
+            (item.name, item.category, item.location, item.qty, item.unit, item.source))
+        return {"added": cur.lastrowid, "name": item.name}
 
 
 @app.post("/api/receipt")
@@ -236,24 +334,19 @@ def add_receipt(rec: ReceiptIn):
 
 @app.patch("/api/inventory/{item_id}")
 def patch_item(item_id: int, item: ItemIn):
-    conn = db()
-    if not conn.execute("SELECT id FROM inventory WHERE id=?", (item_id,)).fetchone():
-        conn.close()
-        raise HTTPException(404, "not found")
-    conn.execute(
-        "UPDATE inventory SET name=?, qty=?, unit=?, location=?, category=?, updated_at=datetime('now') WHERE id=?",
-        (item.name, item.qty, item.unit, item.location, item.category, item_id))
-    conn.commit()
-    conn.close()
+    with db() as conn:
+        if not conn.execute(
+                "UPDATE inventory SET name=?, qty=?, unit=?, location=?, category=?, "
+                "updated_at=datetime('now') WHERE id=?",
+                (item.name, item.qty, item.unit, item.location, item.category, item_id)).rowcount:
+            raise HTTPException(404, "not found")
     return {"ok": True}
 
 
 @app.delete("/api/inventory/{item_id}")
 def delete_item(item_id: int):
-    conn = db()
-    conn.execute("DELETE FROM inventory WHERE id=?", (item_id,))
-    conn.commit()
-    conn.close()
+    with db() as conn:
+        conn.execute("DELETE FROM inventory WHERE id=?", (item_id,))
     return {"ok": True}
 
 
@@ -269,7 +362,8 @@ def recipe_dict(r: sqlite3.Row) -> dict:
 
 @app.get("/api/recipes")
 def list_recipes():
-    rows = db().execute("SELECT * FROM recipes ORDER BY kind, name").fetchall()
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM recipes ORDER BY kind, name").fetchall()
     out = []
     prefs = preference_map()
     for r in rows:
@@ -364,7 +458,7 @@ def get_recipe(recipe_id: int):
 
 class RecipeIn(BaseModel):
     name: str
-    kind: str = "weeknight"
+    kind: Kind = "weeknight"
     minutes: int = 30
     servings: int = 4
     protein_per_serving: float = 0
@@ -428,7 +522,7 @@ def add_recipe(r: RecipeIn):
 
 class RecipePatch(BaseModel):
     name: str | None = None
-    kind: str | None = None
+    kind: Kind | None = None
     minutes: int | None = None
     servings: int | None = None
     protein_per_serving: float | None = None
@@ -481,15 +575,11 @@ def update_recipe(recipe_id: int, r: RecipePatch):
 
 @app.delete("/api/recipes/{recipe_id}")
 def delete_recipe(recipe_id: int):
-    conn = db()
-    used = conn.execute("SELECT 1 FROM plan WHERE recipe_id=? LIMIT 1", (recipe_id,)).fetchone()
-    if used:
-        conn.close()
-        raise HTTPException(409, "recipe is in the current plan; remove that plan day first")
-    conn.execute("DELETE FROM recipes WHERE id=?", (recipe_id,))
-    conn.execute("DELETE FROM feedback WHERE recipe_id=?", (recipe_id,))
-    conn.commit()
-    conn.close()
+    with db() as conn:
+        if conn.execute("SELECT 1 FROM plan WHERE recipe_id=? LIMIT 1", (recipe_id,)).fetchone():
+            raise HTTPException(409, "recipe appears in a meal plan (past or current); remove those plan days first")
+        conn.execute("DELETE FROM feedback WHERE recipe_id=?", (recipe_id,))
+        conn.execute("DELETE FROM recipes WHERE id=?", (recipe_id,))
     return {"ok": True}
 
 
@@ -505,24 +595,22 @@ class FeedbackIn(BaseModel):
 def add_feedback(f: FeedbackIn):
     if f.thumbs not in (1, -1):
         raise HTTPException(400, "thumbs must be 1 or -1")
-    conn = db()
-    conn.execute("INSERT INTO feedback(recipe_id,thumbs,note) VALUES(?,?,?)",
-                 (f.recipe_id, f.thumbs, f.note))
-    conn.commit()
-    conn.close()
+    with db() as conn:
+        require_recipe(conn, f.recipe_id)
+        conn.execute("INSERT INTO feedback(recipe_id,thumbs,note) VALUES(?,?,?)",
+                     (f.recipe_id, f.thumbs, f.note))
     return {"ok": True}
 
 
 def preference_map() -> dict:
-    conn = db()
     out = {}
-    for r in conn.execute(
-            "SELECT recipe_id, SUM(CASE WHEN thumbs=1 THEN 1 ELSE 0 END) ups, "
-            "SUM(CASE WHEN thumbs=-1 THEN 1 ELSE 0 END) downs, COUNT(*) n "
-            "FROM feedback GROUP BY recipe_id"):
-        score = r["ups"] - r["downs"]
-        out[r["recipe_id"]] = {"ups": r["ups"], "downs": r["downs"], "score": score}
-    conn.close()
+    with db() as conn:
+        for r in conn.execute(
+                "SELECT recipe_id, SUM(CASE WHEN thumbs=1 THEN 1 ELSE 0 END) ups, "
+                "SUM(CASE WHEN thumbs=-1 THEN 1 ELSE 0 END) downs, COUNT(*) n "
+                "FROM feedback GROUP BY recipe_id"):
+            out[r["recipe_id"]] = {"ups": r["ups"], "downs": r["downs"], "n": r["n"],
+                                   "score": r["ups"] - r["downs"]}
     return out
 
 
@@ -534,7 +622,7 @@ def preferences():
 # ---------------- meal plan ----------------
 
 class PlanIn(BaseModel):
-    date: str  # YYYY-MM-DD
+    date: date  # YYYY-MM-DD
     recipe_id: int
 
 
@@ -544,14 +632,13 @@ def monday_of(d: date) -> date:
 
 @app.get("/api/plan")
 def get_plan(week_start: str | None = None):
-    start = date.fromisoformat(week_start) if week_start else monday_of(date.today())
+    start = week_param(week_start)
     end = start + timedelta(days=6)
-    conn = db()
-    rows = conn.execute(
-        "SELECT p.id AS plan_id, p.date, p.status, p.cooked_at, r.* "
-        "FROM plan p JOIN recipes r ON r.id = p.recipe_id "
-        "WHERE p.date BETWEEN ? AND ? ORDER BY p.date", (start.isoformat(), end.isoformat())).fetchall()
-    conn.close()
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT p.id AS plan_id, p.date, p.status, p.cooked_at, r.* "
+            "FROM plan p JOIN recipes r ON r.id = p.recipe_id "
+            "WHERE p.date BETWEEN ? AND ? ORDER BY p.date", (start.isoformat(), end.isoformat())).fetchall()
     meals = []
     prefs = preference_map()
     for r in rows:
@@ -566,28 +653,23 @@ def get_plan(week_start: str | None = None):
 
 @app.post("/api/plan")
 def add_plan(p: PlanIn):
-    conn = db()
-    existing = conn.execute(
-        "SELECT id, recipe_id FROM plan WHERE date=? AND slot='dinner'",
-        (p.date,),
-    ).fetchone()
-    if existing:
-        conn.close()
-        if existing["recipe_id"] == p.recipe_id:
-            return {"added": existing["id"], "existing": True}
-        raise HTTPException(409, "a dinner is already planned for this date")
-    cur = conn.execute("INSERT INTO plan(date,recipe_id) VALUES(?,?)", (p.date, p.recipe_id))
-    conn.commit()
-    conn.close()
-    return {"added": cur.lastrowid}
+    day = p.date.isoformat()
+    with db() as conn:
+        require_recipe(conn, p.recipe_id)
+        existing = conn.execute(
+            "SELECT id, recipe_id FROM plan WHERE date=? AND slot='dinner'", (day,)).fetchone()
+        if existing:
+            if existing["recipe_id"] == p.recipe_id:
+                return {"added": existing["id"], "existing": True}
+            raise HTTPException(409, "a dinner is already planned for this date")
+        cur = conn.execute("INSERT INTO plan(date,recipe_id) VALUES(?,?)", (day, p.recipe_id))
+        return {"added": cur.lastrowid}
 
 
 @app.delete("/api/plan/{plan_id}")
 def delete_plan(plan_id: int):
-    conn = db()
-    conn.execute("DELETE FROM plan WHERE id=?", (plan_id,))
-    conn.commit()
-    conn.close()
+    with db() as conn:
+        conn.execute("DELETE FROM plan WHERE id=?", (plan_id,))
     return {"ok": True}
 
 
@@ -612,29 +694,23 @@ def source_rating_prior(rec) -> float:
 class InventoryIndex:
     """Precomputed normalized inventory for fast coverage matching (same semantics as similar())."""
     def __init__(self, names):
-        self.entries = []
-        for n in names:
-            nn = alias_norm(n)
-            if nn:
-                self.entries.append((nn, frozenset(nn.split())))
+        self.entries = [t for t in (name_tokens(n) for n in names) if t]
 
     def hit(self, name):
-        nn = alias_norm(name)
-        if not nn:
-            return False
-        at = frozenset(nn.split())
-        for n, bt in self.entries:
-            if nn == n or nn in n or n in nn or at <= bt or bt <= at:
-                return True
-        return False
+        toks = name_tokens(name)
+        return bool(toks) and any(tokens_match(toks, e) for e in self.entries)
 
 
 @app.post("/api/plan/generate")
 def generate_week(week_start: str | None = None):
     """Fill missing dinners for the week: Mon-Thu easy 30g+ protein, Fri-Sun involved.
     Scores by thumbs feedback, pantry coverage, and variety. Idempotent: only fills gaps."""
-    start = date.fromisoformat(week_start) if week_start else monday_of(date.today())
-    conn = db()
+    start = week_param(week_start)
+    with db() as conn:
+        return _generate_week(conn, start)
+
+
+def _generate_week(conn, start: date) -> dict:
     prefs = preference_map()
     planned = {r["date"] for r in conn.execute(
         "SELECT date FROM plan WHERE date BETWEEN ? AND ?", (start.isoformat(), (start + timedelta(days=6)).isoformat()))}
@@ -643,7 +719,7 @@ def generate_week(week_start: str | None = None):
     recent_ids = {r["recipe_id"] for r in conn.execute(
         "SELECT recipe_id FROM consumption WHERE date >= ? UNION "
         "SELECT recipe_id FROM plan WHERE date >= ? AND date < ?", (cutoff, cutoff, start.isoformat()))}
-    inv = db().execute("SELECT name FROM inventory WHERE qty > 0").fetchall()
+    inv = conn.execute("SELECT name FROM inventory WHERE qty > 0").fetchall()
     inv_index = InventoryIndex([r["name"] for r in inv])
     # Slim projection: never parse the full raw-JSON-LD metadata blob here.
     recipes = []
@@ -704,23 +780,23 @@ def generate_week(week_start: str | None = None):
                       "score": round(best_score, 2),
                       "pantry_coverage": round(best_cov, 2)})
         used_this_week.add(best["id"])
-        buckets_used |= protein_buckets(best)
-    conn.commit()
-    conn.close()
+        buckets_used |= best["buckets"]
     return {"week_start": start.isoformat(), "filled": added}
 
 
 @app.post("/api/plan/{plan_id}/cook")
 def mark_cooked(plan_id: int):
     """Mark planned meal as cooked/eaten: deduct ingredients from inventory."""
-    conn = db()
+    with db() as conn:
+        return _mark_cooked(conn, plan_id)
+
+
+def _mark_cooked(conn, plan_id: int) -> dict:
     row = conn.execute("SELECT p.*, r.ingredients, r.name FROM plan p JOIN recipes r ON r.id=p.recipe_id "
                        "WHERE p.id=?", (plan_id,)).fetchone()
     if not row:
-        conn.close()
         raise HTTPException(404, "plan entry not found")
     if row["status"] == "cooked":
-        conn.close()
         raise HTTPException(400, "already cooked")
     shortages = []
     deducted = []
@@ -751,8 +827,6 @@ def mark_cooked(plan_id: int):
     conn.execute("UPDATE plan SET status='cooked', cooked_at=datetime('now') WHERE id=?", (plan_id,))
     conn.execute("INSERT INTO consumption(plan_id,recipe_id,date) VALUES(?,?,?)",
                  (plan_id, row["recipe_id"], row["date"]))
-    conn.commit()
-    conn.close()
     return {"ok": True, "recipe": row["name"], "deducted": deducted, "shortages": shortages}
 
 
@@ -796,12 +870,9 @@ def compute_gaps(conn, start: date):
 @app.get("/api/shoppinglist")
 def shopping_list(week_start: str | None = None):
     """Computed view: what the current plan still needs (no persistence)."""
-    start = date.fromisoformat(week_start) if week_start else monday_of(date.today())
-    conn = db()
-    try:
+    start = week_param(week_start)
+    with db() as conn:
         meals, gaps = compute_gaps(conn, start)
-    finally:
-        conn.close()
     return {"week_start": start.isoformat(), "meals": meals,
             "items": [{k: g[k] for k in ("item", "need_total", "have", "buy", "unit")} for g in gaps]}
 
@@ -849,17 +920,16 @@ class ShoppingPatch(BaseModel):
 
 
 def _shop_week(week_start: str | None) -> date:
-    return date.fromisoformat(week_start) if week_start else monday_of(date.today())
+    return week_param(week_start)
 
 
 @app.get("/api/shopping")
 def shopping_get(week_start: str | None = None):
     start = _shop_week(week_start)
-    conn = db()
-    rows = conn.execute(
-        "SELECT * FROM shopping_items WHERE week_start=? ORDER BY checked, name",
-        (start.isoformat(),)).fetchall()
-    conn.close()
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM shopping_items WHERE week_start=? ORDER BY checked, name",
+            (start.isoformat(),)).fetchall()
     items = [{**dict(r), "aisle": aisle_of(r["name"], r["hint"])} for r in rows]
     return {"week_start": start.isoformat(), "items": items}
 
@@ -868,100 +938,92 @@ def shopping_get(week_start: str | None = None):
 def shopping_generate(week_start: str | None = None):
     """Rebuild auto gap rows from the current plan; manual rows and checked-off rows persist."""
     start = _shop_week(week_start)
-    conn = db()
-    try:
+    week = start.isoformat()
+    with db() as conn:
         _, gaps = compute_gaps(conn, start)
-        conn.execute("DELETE FROM shopping_items WHERE week_start=? AND source='gap' AND checked=0",
-                     (start.isoformat(),))
+        conn.execute("DELETE FROM shopping_items WHERE week_start=? AND source='gap' AND checked=0", (week,))
+        # A checked-off row means "already in the cart": don't re-add the same item unchecked.
+        in_cart = [r["name"] for r in conn.execute(
+            "SELECT name FROM shopping_items WHERE week_start=? AND checked=1", (week,))]
         for g in gaps:
+            if any(similar(g["item"], name) for name in in_cart):
+                continue
             conn.execute(
                 "INSERT INTO shopping_items(week_start,name,qty,unit,hint,note,source) VALUES(?,?,?,?,?,?, 'gap')",
-                (start.isoformat(), g["item"],
+                (week, g["item"],
                  1 if g["buy"] == "some" else g["buy"], g["unit"], g["hint"],
                  "to taste" if g["buy"] == "some" else ""))
-        conn.commit()
         n = conn.execute("SELECT COUNT(*) FROM shopping_items WHERE week_start=? AND source='gap'",
-                         (start.isoformat(),)).fetchone()[0]
+                         (week,)).fetchone()[0]
         manual = conn.execute("SELECT COUNT(*) FROM shopping_items WHERE week_start=? AND source='manual'",
-                              (start.isoformat(),)).fetchone()[0]
-        return {"week_start": start.isoformat(), "generated": n, "manual_kept": manual}
-    finally:
-        conn.close()
+                              (week,)).fetchone()[0]
+    return {"week_start": week, "generated": n, "manual_kept": manual}
 
 
 @app.post("/api/shopping")
-def shopping_add(item: ShoppingIn):
-    start = _shop_week(item.week_start)
-    conn = db()
-    cur = conn.execute(
-        "INSERT INTO shopping_items(week_start,name,qty,unit,hint,note,source) VALUES(?,?,?,?,?,?, 'manual')",
-        (start.isoformat(), item.name.strip(), item.qty, item.unit, item.hint, item.note))
-    conn.commit()
-    conn.close()
+def shopping_add(item: ShoppingIn, week_start: str | None = None):
+    # The UI sends the week as ?week_start=; the body field is also accepted.
+    start = _shop_week(item.week_start or week_start)
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO shopping_items(week_start,name,qty,unit,hint,note,source) VALUES(?,?,?,?,?,?, 'manual')",
+            (start.isoformat(), item.name.strip(), item.qty, item.unit, item.hint, item.note))
     return {"added": cur.lastrowid}
 
 
 @app.patch("/api/shopping/{item_id}")
 def shopping_patch(item_id: int, patch: ShoppingPatch):
-    conn = db()
-    if not conn.execute("UPDATE shopping_items SET checked=? WHERE id=?", (1 if patch.checked else 0, item_id)).rowcount:
-        conn.close()
-        raise HTTPException(404, "not found")
-    conn.commit()
-    conn.close()
+    with db() as conn:
+        if not conn.execute("UPDATE shopping_items SET checked=? WHERE id=?",
+                            (1 if patch.checked else 0, item_id)).rowcount:
+            raise HTTPException(404, "not found")
     return {"ok": True}
 
 
 @app.delete("/api/shopping/{item_id}")
 def shopping_delete(item_id: int):
-    conn = db()
-    conn.execute("DELETE FROM shopping_items WHERE id=?", (item_id,))
-    conn.commit()
-    conn.close()
+    with db() as conn:
+        conn.execute("DELETE FROM shopping_items WHERE id=?", (item_id,))
     return {"ok": True}
 
 
 @app.post("/api/shopping/purchase")
 def shopping_purchase(week_start: str | None = None):
-    """Checked-off rows become inventory (the loop closes after the store trip)."""
+    """Checked-off rows become inventory (the loop closes after the store trip).
+    One transaction: a failure part-way leaves both the list and inventory untouched."""
     start = _shop_week(week_start)
-    conn = db()
-    rows = conn.execute("SELECT * FROM shopping_items WHERE week_start=? AND checked=1",
-                        (start.isoformat(),)).fetchall()
-    conn.close()
     added = []
-    for r in rows:
-        location = r["hint"] if r["hint"] in ("pantry", "freezer", "fridge") else \
-            {"Frozen": "freezer", "Dairy & Eggs": "fridge", "Produce": "fridge",
-             "Meat & Seafood": "fridge"}.get(aisle_of(r["name"], r["hint"]), "pantry")
-        conn2 = db()
-        # Exact-name merge only: fuzzy similar() could absorb "sour cream" into
-        # "sour cream & onion kettle chips" — purchases are explicit, keep them distinct.
-        nn = norm(r["name"])
-        exact = next((row for row in conn2.execute("SELECT id, name, qty FROM inventory")
-                      if norm(row["name"]) == nn), None)
-        if exact:
-            conn2.execute("UPDATE inventory SET qty = qty + ?, location = ?, updated_at = datetime('now') WHERE id = ?",
-                          (r["qty"], location, exact["id"]))
-            res = {"merged": exact["id"], "name": exact["name"]}
-        else:
-            cur = conn2.execute(
-                "INSERT INTO inventory(name,location,qty,unit,source) VALUES(?,?,?,?,?)",
-                (r["name"], location, r["qty"], r["unit"], "shopping list"))
-            res = {"added": cur.lastrowid, "name": r["name"]}
-        conn2.execute("DELETE FROM shopping_items WHERE id=?", (r["id"],))
-        conn2.commit()
-        conn2.close()
-        added.append({**res, "qty": r["qty"], "unit": r["unit"], "location": location})
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM shopping_items WHERE week_start=? AND checked=1",
+                            (start.isoformat(),)).fetchall()
+        for r in rows:
+            location = r["hint"] if r["hint"] in ("pantry", "freezer", "fridge") else \
+                {"Frozen": "freezer", "Dairy & Eggs": "fridge", "Produce": "fridge",
+                 "Meat & Seafood": "fridge"}.get(aisle_of(r["name"], r["hint"]), "pantry")
+            # Exact-name merge only: fuzzy similar() could absorb "sour cream" into
+            # "sour cream & onion kettle chips" — purchases are explicit, keep them distinct.
+            nn = norm(r["name"])
+            exact = next((row for row in conn.execute("SELECT id, name, qty FROM inventory")
+                          if norm(row["name"]) == nn), None)
+            if exact:
+                conn.execute("UPDATE inventory SET qty = qty + ?, location = ?, updated_at = datetime('now') WHERE id = ?",
+                             (r["qty"], location, exact["id"]))
+                res = {"merged": exact["id"], "name": exact["name"]}
+            else:
+                cur = conn.execute(
+                    "INSERT INTO inventory(name,location,qty,unit,source) VALUES(?,?,?,?,?)",
+                    (r["name"], location, r["qty"], r["unit"], "shopping list"))
+                res = {"added": cur.lastrowid, "name": r["name"]}
+            conn.execute("DELETE FROM shopping_items WHERE id=?", (r["id"],))
+            added.append({**res, "qty": r["qty"], "unit": r["unit"], "location": location})
     return {"week_start": start.isoformat(), "added": added}
 
 
 @app.get("/api/summary")
 def summary():
-    conn = db()
-    n_inv = conn.execute("SELECT COUNT(*) c FROM inventory WHERE qty > 0").fetchone()["c"]
-    n_low = conn.execute("SELECT COUNT(*) c FROM inventory WHERE qty <= 0").fetchone()["c"]
-    conn.close()
+    with db() as conn:
+        n_inv = conn.execute("SELECT COUNT(*) c FROM inventory WHERE qty > 0").fetchone()["c"]
+        n_low = conn.execute("SELECT COUNT(*) c FROM inventory WHERE qty <= 0").fetchone()["c"]
     return {"inventory_items": n_inv, "depleted_items": n_low,
             "server_time": datetime.now().isoformat()}
 

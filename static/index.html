@@ -177,7 +177,9 @@ let feedbackState = {};   // plan_id -> +1/-1 (this view)
 
 function esc(value) { return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function toast(msg, ms=3500) {
-  const t = $('#toast'); t.textContent = msg; t.style.display = 'block';
+  // msg: plain text, or a DOM node for styled content (never an HTML string).
+  const t = $('#toast'); if (msg instanceof Node) t.replaceChildren(msg); else t.textContent = msg;
+  t.style.display = 'block';
   clearTimeout(t._h); t._h = setTimeout(() => t.style.display='none', ms);
 }
 async function api(path, opts) {
@@ -264,9 +266,13 @@ async function vote(planId, thumbs) {
 async function cook(planId) {
   if (!confirm('Mark as made? Ingredients will be deducted from inventory.')) return;
   const res = await api(`/api/plan/${planId}/cook`, {method:'POST'});
-  let msg = `✔ ${res.recipe} — deducted ${res.deducted.length} items.`;
-  if (res.shortages.length)
-    msg += `<br><span style="color:var(--amber)">Short: ${res.shortages.map(s=>s.still_needed+' '+s.item).join(', ')}</span>`;
+  const msg = document.createElement('div');
+  msg.textContent = `✔ ${res.recipe} — deducted ${res.deducted.length} items.`;
+  if (res.shortages.length) {
+    const short = document.createElement('div'); short.style.color = 'var(--amber)';
+    short.textContent = 'Short: ' + res.shortages.map(s => `${s.still_needed} ${s.unit || ''} ${s.item}`.replace(/\s+/g, ' ')).join(', ');
+    msg.appendChild(short);
+  }
   toast(msg, 6000);
   loadPlan();
 }
@@ -299,10 +305,10 @@ async function loadInventory() {
   for (const it of items) {
     const tr = document.createElement('tr');
     if (it.qty <= 0) tr.className = 'depleted';
-    tr.innerHTML = `<td>${it.name}</td>
-      <td>${+it.qty.toFixed(2)}</td><td>${it.unit||''}</td>
-      <td><span class="badge loc-${it.location}">${it.location}</span></td>
-      <td class="muted">${it.source||''}</td>
+    tr.innerHTML = `<td>${esc(it.name)}</td>
+      <td>${+it.qty.toFixed(2)}</td><td>${esc(it.unit)}</td>
+      <td><span class="badge loc-${esc(it.location)}">${esc(it.location)}</span></td>
+      <td class="muted">${esc(it.source)}</td>
       <td>
         <button class="btn small" onclick="bump(${it.id}, 1)">+</button>
         <button class="btn small" onclick="bump(${it.id}, -1)">−</button>
