@@ -11,6 +11,10 @@ ingredients when you mark a meal as cooked.
     # open http://<host>:8017
 
 DB lives at `./data/pantry.db` (override with `PANTRY_DB=/path/to.db`).
+"Today" and "this week" use `PANTRY_TZ` (an IANA zone such as `America/New_York`;
+the Docker image defaults to that), falling back to the machine's local time.
+The DB runs in SQLite WAL mode, so back it up with `sqlite3 pantry.db ".backup ..."`,
+not a plain `cp`.
 
 ## Deploy on Unraid (Docker, from this repo)
 
@@ -35,6 +39,15 @@ Direct UI: `http://192.168.1.2:61400` (or via your reverse proxy pointing at
 `/mnt/user/appdata/pantry-planner/data/pantry.db` and survives rebuilds.
 
 Upgrade cycle (after the agent pushes changes):
+
+The container runs as the unprivileged Unraid user `nobody:users` (99:100), not
+root. **Once**, before the first upgrade to such an image, hand the data folder
+to that user, or the app cannot write its DB and will fail at startup:
+
+    chown -R 99:100 /mnt/user/appdata/pantry-planner/data
+
+To use a different household time zone, add `-e PANTRY_TZ=America/Chicago`
+(etc.) to `docker run`. The image has a health check against `/api/summary`.
 
     cd /mnt/user/appdata/pantry-planner/src && git pull
     docker rm -f pantry-planner
@@ -62,13 +75,35 @@ map `/data` to `/mnt/user/appdata/pantry-planner/data`.
   - `GET /api/shoppinglist` — computed shortages (unchanged contract, used by MCP `get_shopping_list`)
 - `POST /api/recipes` — add a legacy/manual recipe; prefer direct internet imports, then fallback sources. Generated recipes are allowed but less preferred.
 
+**Units.** Quantities are unit-aware (`units.py`). Volumes convert among
+themselves (tsp, tbsp, cup, fl oz, pint, quart, gallon, ml, l) and so do weights
+(g, kg, oz, lb); `oz` is always weight. Everything else (each, can, clove,
+bottle, ...) only matches the same unit, and a blank unit means "each". Weight
+and volume never convert into each other. In practice:
+
+- The shopping list sums needs per item and comparable unit (2 tbsp + 1/4 cup
+  = 6 tbsp) and subtracts converted stock. Stock held in an incomparable unit
+  (a bottle of soy sauce vs 3 tbsp) counts as covering the need.
+- "Made it" deducts converted amounts (24 oz from a 2 lb row leaves 0.5 lb).
+  Stock in an incomparable unit is left untouched and reported in `deducted`
+  with `qty: null`, rather than subtracting tablespoons from bottles.
+- Adding stock merges into an existing row only when the units are comparable
+  (the row keeps its unit). A merge keeps the row's location unless the new
+  item states one.
+
 ## ChatGPT MCP (read-only initial integration)
 
 The existing FastAPI container also serves a Streamable HTTP MCP endpoint at
 `http://pantry-planner:8080/mcp/` on the Unraid Docker network. It exposes:
 
-- `get_planning_context(week_start)`: stock, recipes with preference scores,
-  the previous week's meal statuses, and the target week's saved plan.
+- `get_planning_context(week_start, candidate_limit=60)`: stock, the top
+  dinner candidates ranked by the planner's own score (thumbs, pantry coverage,
+  source rating, recently-cooked penalty) with the nights each fits, its main
+  proteins and missing ingredients, plus the previous week's meal statuses and
+  the target week's saved plan. Candidates are compact, so the context stays
+  small even with thousands of imported recipes.
+- `get_recipe_details(recipe_id)`: one recipe's ingredients, steps, times,
+  yield and source nutrition (raw source markup and reader reviews omitted).
 - `get_inventory()`: current on-hand inventory.
 - `get_weekly_plan(week_start)`: a saved Monday–Sunday plan and cooked statuses.
 - `get_shopping_list(week_start)`: shortages for a saved plan.
@@ -102,12 +137,15 @@ Run regression tests (including the mounted read-only MCP transport):
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install -r requirements.txt httpx
+python3 -m pip install -r requirements-dev.txt
 python3 -m unittest discover -s tests -v
+node tests/test_recipes_ui.js
 ```
 
+GitHub Actions runs the same commands on every push to `main` and every pull request.
+
 If system Python has no pip, use `uv venv .venv` and
-`uv pip install --python .venv/bin/python -r requirements.txt httpx`, then activate.
+`uv pip install --python .venv/bin/python -r requirements-dev.txt`, then activate.
 The global Hermes environment may contain MCP **2.x**; use the project environment
 with the declared `mcp>=1.30,<2` requirement rather than changing MCP APIs.
 All tests redirect app initialization and writes to disposable databases.
@@ -117,7 +155,8 @@ The private-archive integration test skips when its external fixture is unavaila
 
 - `protein_per_serving` values in `seed_data.py` are estimates; tune via UI/API.
 - Recipes measure in cooking units (tbsp/cloves), receipts track purchase units
-  (bottle/head/oz) — shortages reported at cook time double as shopping hints.
+  (bottle/head/oz). Comparable units convert (see **Units** above); a bottle or
+  head in stock is assumed to cover the recipe and is never decremented by tbsp.
 - Pantry staples (oil, spices) are assumed; add them to inventory to track properly.
 
 ## Rich recipes and direct imports

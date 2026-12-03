@@ -5,16 +5,9 @@ import json
 import re
 import sqlite3
 from pathlib import Path
-from recipe_import import extract_recipe, normalize, migrate, upsert
+from recipe_import import NON_DINNER_TAGS, extract_recipe, normalize, migrate, upsert
 
-NON_DINNER_CATS = {
-    'dessert', 'desserts', 'breakfast', 'brunch', 'drinks', 'cocktail', 'cocktails',
-    'non-alcoholic drinks', 'alcoholic drinks', 'beverages', 'smoothie', 'smoothies',
-    'appetizer', 'appetizers', 'side dish', 'side dishes', 'salad', 'salads',
-    'snack', 'snacks', 'bread', 'breads', 'sauce', 'sauces', 'condiment', 'condiments',
-    'candy', 'jam', 'jams', 'jellies and preserves', 'preserves', 'syrup', 'syrups',
-    'leftovers', 'pickup meal', 'punch', 'cocktail food',
-}
+NON_DINNER_CATS = NON_DINNER_TAGS  # shared with the planner
 
 
 def curated(ldjson, min_rating, min_count, exclude_cats):

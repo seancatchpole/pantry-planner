@@ -1,3 +1,6 @@
-fastapi
-uvicorn[standard]
-mcp>=1.30,<2
+# Direct dependencies, pinned to the versions the test suite last passed with.
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+mcp==1.30.0
+# IANA time zone data for PANTRY_TZ (slim images and Windows ship none).
+tzdata==2026.6

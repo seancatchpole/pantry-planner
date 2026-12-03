@@ -8,6 +8,7 @@ import sqlite3
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
@@ -16,11 +17,21 @@ from typing import Literal
 
 from pydantic import BaseModel, field_validator
 
+from recipe_import import NON_DINNER_TAGS
+from units import compatible, convert
+
 BASE = Path(__file__).parent
 DB_PATH = Path(os.environ.get("PANTRY_DB", BASE / "data" / "pantry.db"))
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 MIN_WEEKNIGHT_PROTEIN = float(os.environ.get("MIN_WEEKNIGHT_PROTEIN", 30))
 MIN_WEEKEND_PROTEIN = float(os.environ.get("MIN_WEEKEND_PROTEIN", 20))
+# Household time zone for "today" / "this week". Containers run on UTC, which
+# rolls the date (and on Sunday evening, the week) over hours early in the US.
+LOCAL_TZ = ZoneInfo(os.environ["PANTRY_TZ"]) if os.environ.get("PANTRY_TZ") else None
+
+
+def today() -> date:
+    return datetime.now(LOCAL_TZ).date()
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -43,7 +54,8 @@ class _Conn(sqlite3.Connection):
 
 
 def db():
-    conn = sqlite3.connect(DB_PATH, factory=_Conn)
+    # timeout = SQLite busy_timeout: the UI, receipt agent and MCP can write concurrently.
+    conn = sqlite3.connect(DB_PATH, factory=_Conn, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
@@ -52,7 +64,7 @@ def db():
 def week_param(week_start: str | None) -> date:
     """Parse a ?week_start= query value; default to this week's Monday."""
     if not week_start:
-        return monday_of(date.today())
+        return monday_of(today())
     try:
         return date.fromisoformat(week_start)
     except ValueError:
@@ -70,6 +82,8 @@ def init_db():
 
 
 def _init_schema(conn):
+    # WAL lets readers proceed during a write; the setting persists in the DB file.
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS inventory (
@@ -314,11 +328,13 @@ def list_inventory():
 def add_item(item: ItemIn):
     with db() as conn:
         for r in conn.execute("SELECT * FROM inventory").fetchall():
-            if similar(r["name"], item.name):
+            # Merge only when the units are comparable (2 lb onto 3 cups is meaningless);
+            # the row keeps its unit and the added qty is converted into it.
+            if similar(r["name"], item.name) and compatible(r["unit"], item.unit):
+                location = item.location if "location" in item.model_fields_set else r["location"]
                 conn.execute(
-                    "UPDATE inventory SET qty = qty + ?, unit = COALESCE(NULLIF(?, ''), unit), "
-                    "location = ?, updated_at = datetime('now') WHERE id = ?",
-                    (item.qty, item.unit, item.location or r["location"], r["id"]))
+                    "UPDATE inventory SET qty = qty + ?, location = ?, updated_at = datetime('now') WHERE id = ?",
+                    (convert(item.qty, item.unit, r["unit"]), location, r["id"]))
                 return {"merged": r["id"], "name": r["name"]}
         cur = conn.execute(
             "INSERT INTO inventory(name,category,location,qty,unit,source) VALUES(?,?,?,?,?,?)",
@@ -328,7 +344,9 @@ def add_item(item: ItemIn):
 
 @app.post("/api/receipt")
 def add_receipt(rec: ReceiptIn):
-    results = [add_item(ItemIn(**{**i.model_dump(), "source": i.source or rec.source})) for i in rec.items]
+    # exclude_unset keeps "was a location given?" visible to add_item's merge.
+    results = [add_item(ItemIn(**{**i.model_dump(exclude_unset=True), "source": i.source or rec.source}))
+               for i in rec.items]
     return {"added_or_merged": len(results), "detail": results}
 
 
@@ -701,6 +719,57 @@ class InventoryIndex:
         return bool(toks) and any(tokens_match(toks, e) for e in self.entries)
 
 
+def recent_recipe_ids(conn, start: date) -> set:
+    """Recipes cooked or planned in the 30 days before the week being planned."""
+    cutoff, s = (start - timedelta(days=30)).isoformat(), start.isoformat()
+    return {r["recipe_id"] for r in conn.execute(
+        "SELECT recipe_id FROM consumption WHERE date >= ? AND date < ? UNION "
+        "SELECT recipe_id FROM plan WHERE date >= ? AND date < ?", (cutoff, s, cutoff, s))}
+
+
+def load_candidates(conn) -> list[dict]:
+    """Slim recipe projection (never parses the raw JSON-LD blob) with pantry
+    coverage, missing ingredients and protein buckets computed once per recipe."""
+    inv_index = InventoryIndex([r["name"] for r in conn.execute("SELECT name FROM inventory WHERE qty > 0")])
+    recipes = []
+    for row in conn.execute(
+            "SELECT id,name,kind,minutes,servings,protein_per_serving,ingredients,tags,"
+            " json_extract(metadata,'$.rating') AS rating_json FROM recipes"):
+        rec = dict(row)
+        rec["ingredients"] = json.loads(rec["ingredients"] or "[]")
+        rec["tags"] = [t for t in (rec["tags"] or "").split(",") if t]
+        rec["metadata"] = {"rating": json.loads(rec.pop("rating_json") or "{}")}
+        ings = [i for i in rec["ingredients"] if i.get("name") and not is_ing_header(i["name"])]
+        rec["missing"] = [i["name"] for i in ings if not inv_index.hit(i["name"])]
+        rec["cov"] = (len(ings) - len(rec["missing"])) / max(1, len(ings))
+        rec["buckets"] = protein_buckets(rec)
+        recipes.append(rec)
+    return recipes
+
+
+def is_dinner(rec) -> bool:
+    return not any(t.lower() in NON_DINNER_TAGS for t in rec["tags"])
+
+
+def fits_night(rec, kind: str) -> bool:
+    """Mon-Thu: weeknight recipes with 30g+ protein. Fri-Sun: anything with 20g+
+    (keeps flan/pastry-class dishes out of the unbounded weekend pool)."""
+    if kind == "weeknight":
+        return rec["kind"] == "weeknight" and rec["protein_per_serving"] >= MIN_WEEKNIGHT_PROTEIN
+    return rec["protein_per_serving"] >= MIN_WEEKEND_PROTEIN
+
+
+def base_score(rec, kind: str, prefs: dict, recent_ids: set) -> float:
+    score = prefs.get(rec["id"], {}).get("score", 0) * 3.0
+    if kind == "weekend" and rec["kind"] == "weekend":
+        score += 2.0  # prefer involved builds on Fri-Sun
+    score += rec["cov"] * 2.0
+    score += source_rating_prior(rec)  # published stars as a weak prior
+    if rec["id"] in recent_ids:
+        score -= 4.0
+    return score
+
+
 @app.post("/api/plan/generate")
 def generate_week(week_start: str | None = None):
     """Fill missing dinners for the week: Mon-Thu easy 30g+ protein, Fri-Sun involved.
@@ -714,27 +783,8 @@ def _generate_week(conn, start: date) -> dict:
     prefs = preference_map()
     planned = {r["date"] for r in conn.execute(
         "SELECT date FROM plan WHERE date BETWEEN ? AND ?", (start.isoformat(), (start + timedelta(days=6)).isoformat()))}
-    # variety: dishes cooked/eaten in last 30 days
-    cutoff = (date.today() - timedelta(days=30)).isoformat()
-    recent_ids = {r["recipe_id"] for r in conn.execute(
-        "SELECT recipe_id FROM consumption WHERE date >= ? UNION "
-        "SELECT recipe_id FROM plan WHERE date >= ? AND date < ?", (cutoff, cutoff, start.isoformat()))}
-    inv = conn.execute("SELECT name FROM inventory WHERE qty > 0").fetchall()
-    inv_index = InventoryIndex([r["name"] for r in inv])
-    # Slim projection: never parse the full raw-JSON-LD metadata blob here.
-    recipes = []
-    for row in conn.execute(
-            "SELECT id,name,kind,minutes,servings,protein_per_serving,ingredients,tags,"
-            " json_extract(metadata,'$.rating') AS rating_json FROM recipes"):
-        rec = dict(row)
-        rec["ingredients"] = json.loads(rec["ingredients"] or "[]")
-        rec["tags"] = [t for t in (rec["tags"] or "").split(",") if t]
-        rec["metadata"] = {"rating": json.loads(rec.pop("rating_json") or "{}")}
-        # Inventory is fixed for the run: coverage & protein buckets computed once per recipe.
-        ings = [i for i in rec["ingredients"] if i.get("name") and not is_ing_header(i["name"])]
-        rec["cov"] = sum(1 for i in ings if inv_index.hit(i["name"])) / max(1, len(ings))
-        rec["buckets"] = protein_buckets(rec)
-        recipes.append(rec)
+    recent_ids = recent_recipe_ids(conn, start)
+    recipes = [r for r in load_candidates(conn) if is_dinner(r)]
     added = []
     used_this_week = set()
     buckets_used = set()
@@ -742,39 +792,19 @@ def _generate_week(conn, start: date) -> dict:
         day = start + timedelta(days=offset)
         if day.isoformat() in planned:
             continue
-        kind = "weeknight" if day.weekday() <= 3 else "weekend"  # Mon-Thu easy, Fri-Sun involved
+        kind = "weeknight" if day.weekday() <= 3 else "weekend"
         candidates = []
         for rec in recipes:
-            if any(t.lower() in ("breakfast", "side", "side dish", "dessert", "desserts", "baking",
-                                 "drinks", "non-alcoholic drinks", "alcoholic drinks", "cocktails",
-                                 "appetizer", "appetizers", "salad", "salads", "snack", "snacks",
-                                 "jams", "jellies and preserves", "preserves", "syrup", "syrups",
-                                 "condiments", "sauces", "smoothies", "bread", "breads") for t in rec["tags"]):
+            if rec["id"] in used_this_week or not fits_night(rec, kind):
                 continue
-            if kind == "weeknight" and rec["kind"] != "weeknight":
-                continue
-            if kind == "weeknight" and rec["protein_per_serving"] < MIN_WEEKNIGHT_PROTEIN:
-                continue
-            if kind == "weekend" and rec["protein_per_serving"] < MIN_WEEKEND_PROTEIN:
-                continue  # keeps flan/pastry-class dishes out of the unbounded weekend pool
-            if rec["id"] in used_this_week:
-                continue
-            pref = prefs.get(rec["id"], {})
-            score = pref.get("score", 0) * 3.0
-            if kind == "weekend" and rec["kind"] == "weekend":
-                score += 2.0  # prefer involved builds on Fri-Sun
-            score += rec["cov"] * 2.0
-            score += source_rating_prior(rec)  # published stars as a weak prior
-            if rec["id"] in recent_ids:
-                score -= 4.0
+            score = base_score(rec, kind, prefs, recent_ids)
             if rec["buckets"] & buckets_used:
                 score -= 3.0  # protein variety within the week
             score += random.uniform(0, 0.3)
             candidates.append((score, rec["cov"], rec))
         if not candidates:
             continue
-        candidates.sort(key=lambda x: -x[0])
-        best_score, best_cov, best = candidates[0]
+        best_score, best_cov, best = max(candidates, key=lambda x: x[0])
         cur = conn.execute("INSERT INTO plan(date,recipe_id) VALUES(?,?)", (day.isoformat(), best["id"]))
         added.append({"plan_id": cur.lastrowid, "date": day.isoformat(), "recipe": best["name"],
                       "score": round(best_score, 2),
@@ -782,6 +812,35 @@ def _generate_week(conn, start: date) -> dict:
         used_this_week.add(best["id"])
         buckets_used |= best["buckets"]
     return {"week_start": start.isoformat(), "filled": added}
+
+
+def planning_candidates(week_start: str | None = None, limit: int = 60) -> list[dict]:
+    """Compact, ranked dinner candidates for an agent planning a week: the same
+    eligibility and scoring as /api/plan/generate, without the random jitter."""
+    start = week_param(week_start)
+    prefs = preference_map()
+    with db() as conn:
+        recent_ids = recent_recipe_ids(conn, start)
+        recipes = load_candidates(conn)
+    out = []
+    for rec in recipes:
+        nights = [k for k in ("weeknight", "weekend") if fits_night(rec, k)]
+        if not nights or not is_dinner(rec):
+            continue
+        rating = rec["metadata"]["rating"]
+        out.append({
+            "id": rec["id"], "name": rec["name"], "kind": rec["kind"], "fits": nights,
+            "minutes": rec["minutes"], "servings": rec["servings"],
+            "protein_per_serving": rec["protein_per_serving"], "tags": rec["tags"][:8],
+            "proteins": sorted(rec["buckets"]),
+            "preference": prefs.get(rec["id"], {}),
+            "source_rating": {k: rating.get(k) for k in ("value", "count")} if rating.get("value") is not None else None,
+            "pantry_coverage": round(rec["cov"], 2), "missing": rec["missing"][:8],
+            "recently_cooked": rec["id"] in recent_ids,
+            "score": round(max(base_score(rec, k, prefs, recent_ids) for k in nights), 2),
+        })
+    out.sort(key=lambda r: (-r["score"], r["name"]))
+    return out[:max(1, min(200, limit))]
 
 
 @app.post("/api/plan/{plan_id}/cook")
@@ -801,29 +860,37 @@ def _mark_cooked(conn, plan_id: int) -> dict:
     shortages = []
     deducted = []
     for ing in json.loads(row["ingredients"]):
-        need = float(ing.get("qty", 0))
-        name = ing["name"]
-        if is_ing_header(name) or not name:
-            continue
-        if need <= 0:  # "to taste": can't deduct, but flag if not in stock at all
-            stocked = any(similar(name, r["name"]) for r in
-                          conn.execute("SELECT name FROM inventory WHERE qty > 0").fetchall())
-            if not stocked:
-                shortages.append({"item": name, "still_needed": "some", "unit": ing.get("unit", "")})
+        need = float(ing.get("qty", 0) or 0)
+        name, unit = ing.get("name", ""), ing.get("unit", "")
+        if not name or is_ing_header(name):
             continue
         matches = [r for r in conn.execute("SELECT * FROM inventory WHERE qty > 0").fetchall()
                    if similar(name, r["name"])]
-        matches.sort(key=lambda r: -r["qty"])
-        for m in matches:
+        if need <= 0:  # "to taste": can't deduct, but flag if not in stock at all
+            if not matches:
+                shortages.append({"item": name, "still_needed": "some", "unit": unit})
+            continue
+        comparable = [m for m in matches if compatible(unit, m["unit"])]
+        comparable.sort(key=lambda m: -convert(m["qty"], m["unit"], unit))
+        for m in comparable:
             if need <= 1e-9:
                 break
-            take = min(need, m["qty"])
-            conn.execute("UPDATE inventory SET qty = qty - ?, updated_at=datetime('now') WHERE id=?",
+            take = min(convert(need, unit, m["unit"]), m["qty"])  # in the stock row's unit
+            conn.execute("UPDATE inventory SET qty = MAX(0, qty - ?), updated_at=datetime('now') WHERE id=?",
                          (take, m["id"]))
-            need -= take
-            deducted.append({"used": m["name"], "qty": take, "unit": ing.get("unit", "")})
-        if need > 1e-9:
-            shortages.append({"item": name, "still_needed": round(need, 2), "unit": ing.get("unit", "")})
+            need -= convert(take, m["unit"], unit)
+            deducted.append({"used": m["name"], "qty": round(take, 3), "unit": m["unit"]})
+        if need <= 1e-9:
+            continue
+        other = [m for m in matches if not compatible(unit, m["unit"])]
+        if other:
+            # Stocked in a unit we can't compare (a bottle vs 3 tbsp): assume it
+            # covers the recipe and leave the count for a human to adjust.
+            deducted.append({"used": other[0]["name"], "qty": None, "unit": other[0]["unit"],
+                             "note": f"recipe needs {round(need, 2)} {unit}; stock is in "
+                                     f"{other[0]['unit'] or 'count'}, not deducted"})
+        else:
+            shortages.append({"item": name, "still_needed": round(need, 2), "unit": unit})
     conn.execute("UPDATE plan SET status='cooked', cooked_at=datetime('now') WHERE id=?", (plan_id,))
     conn.execute("INSERT INTO consumption(plan_id,recipe_id,date) VALUES(?,?,?)",
                  (plan_id, row["recipe_id"], row["date"]))
@@ -832,37 +899,39 @@ def _mark_cooked(conn, plan_id: int) -> dict:
 
 def compute_gaps(conn, start: date):
     """Net ingredients needed for the week's planned (not yet cooked) meals, minus stock.
-    Returns (meal_count, [{item, need_total, have, buy, unit, hint}])."""
+    Quantities are summed per name *and* compatible unit (2 tbsp + 1/4 cup = 6 tbsp;
+    cloves and heads stay separate). Stock in an incomparable unit counts as covering
+    the need. Returns (meal_count, [{item, need_total, have, buy, unit, hint}])."""
     end = start + timedelta(days=6)
     meals = conn.execute(
         "SELECT p.status, r.ingredients FROM plan p JOIN recipes r ON r.id=p.recipe_id "
         "WHERE p.date BETWEEN ? AND ? AND p.status='planned'", (start.isoformat(), end.isoformat())).fetchall()
-    inv = conn.execute("SELECT name, qty FROM inventory").fetchall()
-    need = []  # [(name, qty, unit, hint)]
+    inv = conn.execute("SELECT name, qty, unit FROM inventory WHERE qty > 0").fetchall()
+    need = []  # [name, qty, unit, hint]
     for m in meals:
         for ing in json.loads(m["ingredients"]):
-            name, qty = ing.get("name", ""), float(ing.get("qty", 0) or 0)
+            name, qty, unit = ing.get("name", ""), float(ing.get("qty", 0) or 0), ing.get("unit", "")
             if not name or is_ing_header(name):
                 continue
             for slot in need:
-                if similar(slot[0], name):
-                    slot[1] += qty
+                if compatible(slot[2], unit) and similar(slot[0], name):
+                    slot[1] += convert(qty, unit, slot[2])
                     if not slot[3] and ing.get("hint"):
                         slot[3] = ing["hint"]
                     break
             else:
-                need.append([name, qty, ing.get("unit", ""), ing.get("hint", "")])
+                need.append([name, qty, unit, ing.get("hint", "")])
     out = []
     for name, qty, unit, hint in need:
-        have = sum(r["qty"] for r in inv if similar(name, r["name"]))
-        short = qty - have
+        stock = [r for r in inv if similar(name, r["name"])]
         if qty <= 0:  # "to taste" / unspecified quantity
-            if have > 0:
-                continue
-            out.append({"item": name, "need_total": 0, "have": 0, "buy": "some", "unit": unit, "hint": hint})
-        elif short > 1e-9:
+            if not stock:
+                out.append({"item": name, "need_total": 0, "have": 0, "buy": "some", "unit": unit, "hint": hint})
+            continue
+        have = sum(convert(r["qty"], r["unit"], unit) for r in stock if compatible(unit, r["unit"]))
+        if qty - have > 1e-9 and not any(not compatible(unit, r["unit"]) for r in stock):
             out.append({"item": name, "need_total": round(qty, 2), "have": round(have, 2),
-                        "buy": round(short, 2), "unit": unit, "hint": hint})
+                        "buy": round(qty - have, 2), "unit": unit, "hint": hint})
     out.sort(key=lambda x: x["item"].lower())
     return len(meals), out
 
@@ -997,17 +1066,20 @@ def shopping_purchase(week_start: str | None = None):
         rows = conn.execute("SELECT * FROM shopping_items WHERE week_start=? AND checked=1",
                             (start.isoformat(),)).fetchall()
         for r in rows:
-            location = r["hint"] if r["hint"] in ("pantry", "freezer", "fridge") else \
+            explicit = r["hint"] if r["hint"] in ("pantry", "freezer", "fridge") else None
+            location = explicit or \
                 {"Frozen": "freezer", "Dairy & Eggs": "fridge", "Produce": "fridge",
                  "Meat & Seafood": "fridge"}.get(aisle_of(r["name"], r["hint"]), "pantry")
             # Exact-name merge only: fuzzy similar() could absorb "sour cream" into
             # "sour cream & onion kettle chips" — purchases are explicit, keep them distinct.
+            # Units must be comparable too; the existing row keeps its unit and location.
             nn = norm(r["name"])
-            exact = next((row for row in conn.execute("SELECT id, name, qty FROM inventory")
-                          if norm(row["name"]) == nn), None)
+            exact = next((row for row in conn.execute("SELECT id, name, qty, unit, location FROM inventory")
+                          if norm(row["name"]) == nn and compatible(row["unit"], r["unit"])), None)
             if exact:
+                location = explicit or exact["location"]
                 conn.execute("UPDATE inventory SET qty = qty + ?, location = ?, updated_at = datetime('now') WHERE id = ?",
-                             (r["qty"], location, exact["id"]))
+                             (convert(r["qty"], r["unit"], exact["unit"]), location, exact["id"]))
                 res = {"merged": exact["id"], "name": exact["name"]}
             else:
                 cur = conn.execute(
@@ -1025,7 +1097,7 @@ def summary():
         n_inv = conn.execute("SELECT COUNT(*) c FROM inventory WHERE qty > 0").fetchone()["c"]
         n_low = conn.execute("SELECT COUNT(*) c FROM inventory WHERE qty <= 0").fetchone()["c"]
     return {"inventory_items": n_inv, "depleted_items": n_low,
-            "server_time": datetime.now().isoformat()}
+            "server_time": datetime.now(LOCAL_TZ).isoformat()}
 
 
 # ---------------- static UI ----------------
@@ -1055,6 +1127,8 @@ from mcp_server import make_mcp_server
 pantry_mcp = make_mcp_server(
     list_inventory=list_inventory,
     list_recipes=list_recipes,
+    planning_candidates=planning_candidates,
+    get_recipe=get_recipe,
     get_plan=get_plan,
     preferences=preferences,
     shopping_list=shopping_list,
