@@ -14,6 +14,27 @@ from urllib.parse import urlsplit, urlunsplit, urljoin, parse_qsl, urlencode
 
 MAX_BYTES = 3_000_000
 
+# Recipe tags/categories that are not a dinner main. Shared by the weekly planner
+# (app.py) and the archive importer's curation gate (import_nyt.py); compared lowercased.
+NON_DINNER_TAGS = frozenset({
+    'appetizer', 'appetizers', 'baking', 'beverages', 'bread', 'breads', 'breakfast', 'brunch',
+    'candy', 'cocktail', 'cocktail food', 'cocktails', 'condiment', 'condiments', 'dessert',
+    'desserts', 'drinks', 'alcoholic drinks', 'non-alcoholic drinks', 'jam', 'jams',
+    'jellies and preserves', 'leftovers', 'pickup meal', 'preserves', 'punch', 'salad', 'salads',
+    'sauce', 'sauces', 'side', 'side dish', 'side dishes', 'smoothie', 'smoothies', 'snack',
+    'snacks', 'syrup', 'syrups',
+})
+
+
+def bounded_decompress(data: bytes) -> bytes:
+    """gzip/zlib decompress, refusing output over MAX_BYTES (decompression bombs)."""
+    import zlib
+    d = zlib.decompressobj(wbits=47)  # 32 + 15: auto-detect gzip or zlib header
+    out = d.decompress(data, MAX_BYTES + 1)
+    if len(out) > MAX_BYTES or d.unconsumed_tail:
+        raise ValueError('Source exceeds 3 MB limit after decompression')
+    return out
+
 
 def canonical_url(value):
     if isinstance(value, dict):
@@ -84,12 +105,8 @@ def fetch_url(url):
                     raise ValueError('Source exceeds 3 MB limit')
             # Some CDNs gzip regardless of Accept-Encoding; detect by header or magic bytes.
             encoding = (response.getheader('Content-Encoding') or '').lower()
-            if encoding == 'gzip' or data[:2] == b'\x1f\x8b':
-                import gzip
-                data = gzip.decompress(bytes(data))
-            elif encoding == 'deflate' or data[:2] == b'\x78\x9c':
-                import zlib
-                data = zlib.decompress(bytes(data))
+            if encoding in ('gzip', 'deflate') or data[:2] in (b'\x1f\x8b', b'\x78\x9c'):
+                data = bounded_decompress(bytes(data))
             return data.decode('utf-8', errors='replace'), url
         finally:
             conn.close()
@@ -279,6 +296,10 @@ def minutes(value):
     return round(sum(float(x or 0) * factor for x, factor in zip(m.groups(), (1440, 60, 1, 1/60)))) if m else 0
 
 
+TAG_KEYS = ('keywords', 'recipeCategory', 'recipeCuisine', 'suitableForDiet', 'cookingMethod')
+CLASSIFICATION_KEYS = ('recipeCuisine', 'recipeCategory', 'keywords', 'suitableForDiet', 'cookingMethod')
+
+
 def normalize(raw, source_url=''):
     url = canonical_url(raw.get('url') or raw.get('mainEntityOfPage') or source_url)
     name = text(raw.get('name') or raw.get('headline'))
@@ -306,20 +327,61 @@ def normalize(raw, source_url=''):
     rating = raw.get('aggregateRating') or {}
     if not isinstance(rating, dict):
         rating = {}
-    rating = {k: number(rating.get(key)) for k, key in [('value','ratingValue'),('count','ratingCount'),('review_count','reviewCount'),('best','bestRating'),('worst','worstRating')]}
+    rating = {k: number(rating.get(key)) for k, key in [
+        ('value', 'ratingValue'), ('count', 'ratingCount'), ('review_count', 'reviewCount'),
+        ('best', 'bestRating'), ('worst', 'worstRating')]}
     if rating['value'] is not None:
         rating['best'] = rating['best'] if rating['best'] is not None else 5
         rating['worst'] = rating['worst'] if rating['worst'] is not None else 1
     nutrition = raw.get('nutrition') or {}
     protein = re.search(r'[\d.]+', str(nutrition.get('proteinContent', ''))) if isinstance(nutrition, dict) else None
-    alltags = list(dict.fromkeys(t for key in ('keywords','recipeCategory','recipeCuisine','suitableForDiet','cookingMethod') for t in tags(raw.get(key))))
+    alltags = list(dict.fromkeys(t for key in TAG_KEYS for t in tags(raw.get(key))))
     total = minutes(raw.get('totalTime')) or minutes(raw.get('prepTime')) + minutes(raw.get('cookTime'))
     yield_text = text(raw.get('recipeYield'))
     servings = re.search(r'\d+', yield_text)
     publisher = raw.get('publisher') or {}
-    source_name = 'NYT Cooking' if urlsplit(url).hostname == 'cooking.nytimes.com' else text(publisher.get('name') if isinstance(publisher, dict) else publisher) or (urlsplit(url).hostname or '')
-    metadata = {'raw_jsonld': raw, 'source_name': source_name, 'source_id': raw.get('@id') or raw.get('identifier'), 'description': text(raw.get('description')), 'authors': as_list(raw.get('author')), 'images': as_list(raw.get('image')), 'rating': rating, 'ingredient_sections': sections, 'instructions': nodes, 'yield_text': yield_text, 'times': {k: raw.get(k) for k in ('prepTime','cookTime','totalTime')}, 'nutrition': nutrition, 'nutrition_provenance': {'source_url': url, 'basis': 'source supplied; not independently verified', 'protein_field': 'nutrition.proteinContent'}, 'reviews': as_list(raw.get('review')), 'video': as_list(raw.get('video')), 'tips': raw.get('tips') or raw.get('recipeTips'), 'dates': {k: raw.get(k) for k in ('datePublished','dateModified')}, 'classifications': {k: tags(raw.get(k)) for k in ('recipeCuisine','recipeCategory','keywords','suitableForDiet','cookingMethod')}}
-    return {'name': name, 'source_url': url, 'metadata': metadata, 'ingredients': ingredients, 'steps': flatten_steps(nodes), 'tags': alltags, 'minutes': total, 'kind': 'weeknight' if total and total <= 45 else 'weekend', 'servings': int(servings[0]) if servings else 4, 'protein_per_serving': float(protein[0]) if protein else 0}
+    if urlsplit(url).hostname == 'cooking.nytimes.com':
+        source_name = 'NYT Cooking'
+    else:
+        source_name = (text(publisher.get('name') if isinstance(publisher, dict) else publisher)
+                       or urlsplit(url).hostname or '')
+    metadata = {
+        'raw_jsonld': raw,
+        'source_name': source_name,
+        'source_id': raw.get('@id') or raw.get('identifier'),
+        'description': text(raw.get('description')),
+        'authors': as_list(raw.get('author')),
+        'images': as_list(raw.get('image')),
+        'rating': rating,
+        'ingredient_sections': sections,
+        'instructions': nodes,
+        'yield_text': yield_text,
+        'times': {k: raw.get(k) for k in ('prepTime', 'cookTime', 'totalTime')},
+        'nutrition': nutrition,
+        'nutrition_provenance': {
+            'source_url': url,
+            'basis': 'source supplied; not independently verified',
+            'protein_field': 'nutrition.proteinContent',
+        },
+        'reviews': as_list(raw.get('review')),
+        'video': as_list(raw.get('video')),
+        'tips': raw.get('tips') or raw.get('recipeTips'),
+        'dates': {k: raw.get(k) for k in ('datePublished', 'dateModified')},
+        'classifications': {k: tags(raw.get(k)) for k in CLASSIFICATION_KEYS},
+    }
+    return {
+        'name': name,
+        'source_url': url,
+        'metadata': metadata,
+        'ingredients': ingredients,
+        'steps': flatten_steps(nodes),
+        'tags': alltags,
+        'minutes': total,
+        # Known total <= 45 min is weeknight; unknown duration is weekend (ease heuristic).
+        'kind': 'weeknight' if total and total <= 45 else 'weekend',
+        'servings': int(servings[0]) if servings else 4,
+        'protein_per_serving': float(protein[0]) if protein else 0,
+    }
 
 
 def migrate(conn):

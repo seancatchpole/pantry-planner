@@ -20,6 +20,8 @@ def make_mcp_server(
     *,
     list_inventory: Callable[[], list[dict]],
     list_recipes: Callable[[], list[dict]],
+    planning_candidates: Callable[..., list[dict]],
+    get_recipe: Callable[[int], dict],
     get_plan: Callable[[str | None], dict],
     preferences: Callable[[], dict],
     shopping_list: Callable[[str | None], dict],
@@ -45,12 +47,17 @@ def make_mcp_server(
     )
 
     @server.tool(annotations=READ_ONLY)
-    def get_planning_context(week_start: str) -> dict:
-        """Read inventory, recipes, ratings, and plans for the requested week.
+    def get_planning_context(week_start: str, candidate_limit: int = 60) -> dict:
+        """Read inventory, ranked dinner candidates, and plans for the requested week.
 
         Use before creating a weekly dinner plan. week_start must be a
-        Monday in YYYY-MM-DD format. Previous week's meal statuses are
-        included to avoid repeating recently planned meals.
+        Monday in YYYY-MM-DD format. `candidates` are the top dinner recipes
+        (max candidate_limit, up to 200) ranked by the app's own planner
+        score: family thumbs, pantry coverage, source rating and a
+        recently-cooked penalty. Each lists which nights it fits (weeknight
+        recipes need 30g+ protein), its main proteins and up to 8 missing
+        ingredients. Call get_recipe for full ingredients and steps.
+        Previous week's meal statuses are included to avoid repeats.
         """
         start = date.fromisoformat(week_start)
         if start.weekday() != 0:
@@ -58,11 +65,21 @@ def make_mcp_server(
         return {
             "week_start": week_start,
             "inventory": list_inventory(),
-            "recipes": list_recipes(),
-            "preferences": preferences(),
+            "candidates": planning_candidates(week_start, candidate_limit),
             "previous_week": get_plan((start - timedelta(days=7)).isoformat()),
             "target_week": get_plan(week_start),
         }
+
+    @server.tool(annotations=READ_ONLY)
+    def get_recipe_details(recipe_id: int) -> dict:
+        """Read one recipe's ingredients (qty/unit/name), steps, times, yield
+        and source nutrition. Raw source markup and reader reviews are omitted."""
+        recipe = get_recipe(recipe_id)
+        meta = recipe.get("metadata") or {}
+        keep = ("source_name", "description", "yield_text", "times", "nutrition",
+                "ingredient_sections", "instructions", "rating")
+        recipe["metadata"] = {k: meta[k] for k in keep if k in meta}
+        return recipe
 
     @server.tool(annotations=READ_ONLY)
     def get_inventory() -> list[dict]:
